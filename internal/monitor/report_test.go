@@ -63,7 +63,11 @@ func TestWatchingContinuesWhenAlertsCannotBeDelivered(t *testing.T) {
 		requested, _ := pages.snapshot()
 		if notifier.count() > 0 && len(requested) >= 4 {
 			cancel()
-			<-done
+			// Watching ends only because the context was cancelled; any other
+			// error means it stopped for a reason of its own.
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("stopped watching with %v, want the cancellation", err)
+			}
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
@@ -71,7 +75,9 @@ func TestWatchingContinuesWhenAlertsCannotBeDelivered(t *testing.T) {
 
 	requested, _ := pages.snapshot()
 	cancel()
-	<-done
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("stopped watching with %v, want the cancellation", err)
+	}
 	t.Fatalf("after refused deliveries the monitor made %d page requests and %d delivery attempts; it stopped watching",
 		len(requested), notifier.count())
 }
