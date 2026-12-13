@@ -101,11 +101,12 @@ func TestFetchAllProductsPaginates(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := fakeShop(t, tt.total)
 
-			got, err := FetchAllProducts(context.Background(), srv.URL,
+			crawl, err := FetchAllProducts(context.Background(), srv.URL,
 				func() *http.Client { return srv.Client() }, tt.concurrency, 0)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
+			got := crawl.Products
 			if len(got) != tt.total {
 				t.Fatalf("got %d products, want %d", len(got), tt.total)
 			}
@@ -131,11 +132,12 @@ func TestFetchAllProductsRequestsMaxPageSize(t *testing.T) {
 	total := pageSize + 50
 	srv := fakeShop(t, total)
 
-	got, err := FetchAllProducts(context.Background(), srv.URL,
+	crawl, err := FetchAllProducts(context.Background(), srv.URL,
 		func() *http.Client { return srv.Client() }, 3, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	got := crawl.Products
 	if len(got) != total {
 		t.Fatalf("got %d products, want %d — is limit= being sent?", len(got), total)
 	}
@@ -164,6 +166,10 @@ func TestFetchAllProductsRotatesPerPage(t *testing.T) {
 	}
 }
 
+// A store refusing everything fails on its first page, which no crawl can do
+// without.
+//
+// @spec ACQ-FAIL-014
 func TestFetchAllProductsPropagatesError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -197,11 +203,12 @@ func TestFetchAllProductsHonoursMaxProducts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := fakeShop(t, tt.total)
 
-			got, err := FetchAllProducts(context.Background(), srv.URL,
+			crawl, err := FetchAllProducts(context.Background(), srv.URL,
 				func() *http.Client { return srv.Client() }, 5, tt.maxProducts)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
+			got := crawl.Products
 			if len(got) != tt.want {
 				t.Errorf("got %d products, want %d", len(got), tt.want)
 			}
@@ -276,11 +283,12 @@ func TestFetchAllProductsStopsAtThePaginationCeiling(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	got, err := FetchAllProducts(context.Background(), srv.URL,
+	crawl, err := FetchAllProducts(context.Background(), srv.URL,
 		func() *http.Client { return srv.Client() }, 5, 0)
 	if err != nil {
 		t.Fatalf("hitting the pagination ceiling should end the crawl, not fail it: %v", err)
 	}
+	got := crawl.Products
 	if want := ceiling * pageSize; len(got) != want {
 		t.Errorf("got %d products, want %d — everything up to the ceiling", len(got), want)
 	}
@@ -332,17 +340,21 @@ func TestFetchAllProductsRetriesAFailedPage(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	got, err := FetchAllProducts(context.Background(), srv.URL,
+	crawl, err := FetchAllProducts(context.Background(), srv.URL,
 		func() *http.Client { return srv.Client() }, 1, 0)
 	if err != nil {
 		t.Fatalf("a page that fails twice then succeeds should not fail the crawl: %v", err)
 	}
+	got := crawl.Products
 	if len(got) != 1 {
 		t.Errorf("got %d products, want 1", len(got))
 	}
 }
 
-// @spec ACQ-FAIL-012
+// The first page is the one page a crawl cannot skip, so exhausting its attempts
+// fails the crawl.
+//
+// @spec ACQ-FAIL-012, ACQ-FAIL-014
 func TestFetchAllProductsGivesUpAfterRepeatedPageFailures(t *testing.T) {
 	var mu sync.Mutex
 	attempts := 0
@@ -357,7 +369,7 @@ func TestFetchAllProductsGivesUpAfterRepeatedPageFailures(t *testing.T) {
 
 	if _, err := FetchAllProducts(context.Background(), srv.URL,
 		func() *http.Client { return srv.Client() }, 1, 0); err == nil {
-		t.Fatal("a page failing every attempt should fail the crawl")
+		t.Fatal("a first page failing every attempt should fail the crawl")
 	}
 
 	mu.Lock()

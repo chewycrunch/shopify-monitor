@@ -56,16 +56,25 @@ func NewMonitor(url string, notify Notifier, pb *proxy.ProxyManager, pageWorkers
 	return &Monitor{Url: url, VariantMap: make(map[int64]bool), notify: notify, proxyBroker: pb, pageWorkers: pageWorkers, maxProducts: maxProducts, log: log}
 }
 
-// Initialize variants for the monitor
+// InitializeVariants establishes the store's baseline from one complete crawl.
+//
+// A crawl with missed pages is refused here although a watch crawl accepts it:
+// every variant absent from the baseline reads as newly listed on the next
+// cycle, so one missing page would report a page of false arrivals.
+//
+// @spec ACQ-FAIL-006
 func (m *Monitor) InitializeVariants(ctx context.Context) error {
 	m.log.Info("initializing variants")
-	// Fetch variants and load them into the map
-	res, err := FetchAllProducts(ctx, m.Url, m.nextClient, m.pageWorkers, m.maxProducts)
+	crawl, err := FetchAllProducts(ctx, m.Url, m.nextClient, m.pageWorkers, m.maxProducts)
 	if err != nil {
 		return err
 	}
+	if len(crawl.Missed) > 0 {
+		return fmt.Errorf("baseline crawl missed %d pages %v: %w",
+			len(crawl.Missed), missedPageNumbers(crawl.Missed), crawl.Missed[0].Err)
+	}
 
-	m.log.Info("initialized variants", "count", m.recordBaseline(res))
+	m.log.Info("initialized variants", "count", m.recordBaseline(crawl.Products))
 
 	return nil
 }
@@ -84,7 +93,20 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// Start monitoring the site
+func missedPageNumbers(missed []MissedPage) []int {
+	pages := make([]int, len(missed))
+	for i, p := range missed {
+		pages[i] = p.Page
+	}
+	return pages
+}
+
+// StartWatching polls the store until ctx is cancelled.
+//
+// A crawl that missed pages still succeeded: it ends a run of failures rather
+// than extending one, and its gaps are reported once, on their own line.
+//
+// @spec ACQ-FAIL-004, ACQ-FAIL-017
 func (m *Monitor) StartWatching(ctx context.Context, duration time.Duration) error {
 	if !sleepCtx(ctx, duration) {
 		return ctx.Err()
@@ -102,7 +124,7 @@ func (m *Monitor) StartWatching(ctx context.Context, duration time.Duration) err
 		// delay it is the overwhelming majority of the log and says nothing
 		// beyond "still alive". The events below are what is worth reading.
 		m.log.Debug("refreshing")
-		res, err := FetchAllProducts(ctx, m.Url, m.nextClient, m.pageWorkers, m.maxProducts)
+		crawl, err := FetchAllProducts(ctx, m.Url, m.nextClient, m.pageWorkers, m.maxProducts)
 		if err != nil {
 			// Give up only if the context is done — that is a real shutdown.
 			if ctx.Err() != nil {
@@ -126,7 +148,18 @@ func (m *Monitor) StartWatching(ctx context.Context, duration time.Duration) err
 			failures = 0
 		}
 
-		for _, event := range m.detectChanges(res) {
+		if len(crawl.Missed) > 0 {
+			m.log.Warn("crawl missed pages",
+				"missed", len(crawl.Missed),
+				"pages", missedPageNumbers(crawl.Missed),
+				"attempts", crawl.Missed[0].Attempts,
+			)
+			for _, p := range crawl.Missed {
+				m.log.Debug("missed page", "page", p.Page, "err", p.Err)
+			}
+		}
+
+		for _, event := range m.detectChanges(crawl.Products) {
 			m.report(ctx, event)
 		}
 
@@ -218,6 +251,24 @@ const pageAttempts = 3
 // change does not move a product, so restocks below that line are never seen.
 const pageSize = 250
 
+// A MissedPage is a page the crawl could not read after every permitted attempt.
+type MissedPage struct {
+	Page     int
+	Attempts int
+	Err      error // the last attempt's
+}
+
+// A Crawl is what one walk of a catalogue read: its products in page order, and
+// the pages it had to skip.
+//
+// A crawl does not know whether it is a baseline. Its paging is the same either
+// way; whether a gap is acceptable is for the caller, which knows what it asked
+// for.
+type Crawl struct {
+	Products []utils.Product
+	Missed   []MissedPage
+}
+
 // FetchAllProducts walks the catalogue, newest first, up to maxProducts.
 //
 // maxProducts of zero means the whole catalogue. Otherwise the crawl stops once
@@ -232,10 +283,20 @@ const pageSize = 250
 // down a slot and can slip across a page boundary already passed. A crawl that
 // takes one second instead of seven has far less room for that.
 //
+// A page that fails every attempt is skipped rather than failing the crawl, and
+// recorded in Missed: the pages already read were paid for out of the rate-limit
+// budget, and the unread region is simply not examined this cycle. Three things
+// cannot be skipped. The first page anchors the walk and is the only evidence
+// the store is there at all, so losing it fails the crawl. A batch in which
+// every page fails means the store has stopped answering, and since that
+// produces neither a short page nor the ceiling, it ends the walk. And a
+// cancelled context is shutdown, not a gap, so it fails the crawl.
+//
 // nextClient is called once per page. It must be safe to call concurrently.
 //
 // @spec ACQ-PAGE-001, ACQ-PAGE-002, ACQ-PAGE-003, ACQ-PAGE-004, ACQ-PAGE-007, ACQ-DEPTH-001, ACQ-DEPTH-002, ACQ-DEPTH-003, ACQ-DEPTH-004
-func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient func() *http.Client, concurrency, maxProducts int) ([]utils.Product, error) {
+// @spec ACQ-FAIL-003, ACQ-FAIL-014, ACQ-FAIL-015, ACQ-FAIL-016, ACQ-FAIL-018
+func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient func() *http.Client, concurrency, maxProducts int) (Crawl, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -249,7 +310,11 @@ func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient fun
 		lastPage = (maxProducts + pageSize - 1) / pageSize
 	}
 
-	var all []utils.Product
+	var crawl Crawl
+	done := func() (Crawl, error) {
+		crawl.Products = truncate(crawl.Products, maxProducts)
+		return crawl, nil
+	}
 
 	for start := 1; lastPage == 0 || start <= lastPage; start += concurrency {
 		width := concurrency
@@ -259,6 +324,7 @@ func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient fun
 
 		pages := make([][]utils.Product, width)
 		errs := make([]error, width)
+		attempts := make([]int, width)
 
 		var wg sync.WaitGroup
 		for i := range width {
@@ -268,7 +334,7 @@ func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient fun
 				page := start + i
 
 				var err error
-				for attempt := 1; attempt <= pageAttempts; attempt++ {
+				for attempts[i] = 1; attempts[i] <= pageAttempts; attempts[i]++ {
 					var products []utils.Product
 					products, err = FetchProductPage(ctx, shopifyBaseUrl, page, nextClient())
 					if err == nil {
@@ -283,38 +349,62 @@ func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient fun
 					}
 				}
 
+				attempts[i] = pageAttempts
 				errs[i] = fmt.Errorf("page %d after %d attempts: %w", page, pageAttempts, err)
 			}()
 		}
 		wg.Wait()
 
+		// Requests cut off by shutdown look like failed pages. They are not a
+		// gap in the catalogue, and half a catalogue must not reach detection
+		// as though it were a crawl.
+		if err := ctx.Err(); err != nil {
+			return Crawl{}, err
+		}
+
 		// Walked in page order, so the result matches a sequential crawl and a
 		// batch that ends the walk still keeps the pages before the one that
-		// ended it.
+		// ended it. Failures are held until the walk passes them: one numbered
+		// after a short page lies beyond the catalogue and is not a gap.
+		var missed []MissedPage
 		for i := range width {
 			page := start + i
 
 			if err := errs[i]; err != nil {
-				// Past the endpoint's pagination limit is the end of what can
-				// be read, not a failure — but only after page one, where a 400
-				// is a bad request rather than a boundary.
-				if errors.Is(err, errPastPageLimit) && page > 1 {
-					return truncate(all, maxProducts), nil
+				// Page one is the only evidence the store is there at all. A
+				// 400 on it is a bad request, not the pagination ceiling.
+				if page == 1 {
+					return Crawl{}, err
 				}
-				return nil, err
+				// Past the endpoint's pagination limit is the end of what can
+				// be read, not a failure.
+				if errors.Is(err, errPastPageLimit) {
+					crawl.Missed = append(crawl.Missed, missed...)
+					return done()
+				}
+				missed = append(missed, MissedPage{Page: page, Attempts: attempts[i], Err: err})
+				continue
 			}
 
-			all = append(all, pages[i]...)
+			crawl.Products = append(crawl.Products, pages[i]...)
 
 			// A short page is the last one. Anything fetched past it in this
 			// batch is beyond the end of the catalogue.
 			if len(pages[i]) < pageSize {
-				return truncate(all, maxProducts), nil
+				crawl.Missed = append(crawl.Missed, missed...)
+				return done()
 			}
+		}
+		crawl.Missed = append(crawl.Missed, missed...)
+
+		// A store that has stopped answering yields neither a short page nor
+		// the ceiling, so an uncapped walk would otherwise go on asking.
+		if len(missed) == width {
+			return done()
 		}
 	}
 
-	return truncate(all, maxProducts), nil
+	return done()
 }
 
 // truncate applies a product cap. The cap is enforced here rather than by

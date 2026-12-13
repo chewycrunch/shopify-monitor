@@ -251,6 +251,36 @@ whole crawl would instead discard pages already paid for out of the rate-limit
 budget, which under intermittent proxy failure can prevent any crawl from ever
 completing.
 
+Skipping has limits, set by what the crawl can still know:
+
+- **The first page is not skippable.** A crawl with no first page cannot tell
+  an unreachable store from an empty catalogue, and has nothing to anchor the
+  rest of the walk to, so a failed first page fails the crawl.
+- **A batch in which every page fails ends the crawl.** An uncapped walk
+  terminates only on a short page or the pagination ceiling; a store that has
+  stopped answering produces neither, and the walk would continue until the
+  crawl deadline. Ending at the first wholly failed batch bounds the cost of an
+  outage to one batch of wasted requests. The crawl keeps the pages read before
+  that batch and counts the batch's pages as missed.
+- **A missed page may have been the last.** If the final page fails, the walk
+  continues and ends on the empty page past it; only the failed page itself is
+  lost. Conversely, a page in the same batch numbered after a short page lies
+  beyond the catalogue, so its failure is disregarded rather than counted.
+- **Shutdown is not a gap.** Requests cancelled because the process is stopping
+  fail the crawl outright; a crawl cut short that way is not examined.
+- **A cap is a depth, not a quota.** A capped crawl that misses a page does not
+  read further to make up the shortfall; the cap bounds how deep the catalogue
+  is examined, not how many products are collected.
+
+A crawl that misses pages is still a successful crawl. It reports how many
+pages it missed and which ones, once per crawl, so a region that repeatedly
+fails is visible; it does not count toward the store's consecutive failures,
+and it ends a run of them.
+
+The crawl itself does not know whether it is a baseline. It returns the
+products it read together with the pages it missed, and the caller decides
+whether a gap is acceptable.
+
 **The baseline crawl is the exception.** The crawl that establishes a store's
 initial baseline must be complete. Every variant absent from the baseline is
 indistinguishable, on the next cycle, from a newly published one — so a single
@@ -312,6 +342,8 @@ Consecutive failures are counted and reported, and recovery is reported once.
 | Batch width | Smaller of configured width and pool size; one when no proxies | Configured width as given | Rotation wraps, so a batch wider than the pool puts several simultaneous requests on one address — the pattern rotation exists to prevent. |
 | Crawl duration | Tight per-request timeout, with a whole-crawl deadline as backstop | A single generous crawl deadline; per-request timeouts alone | Concurrency means a crawl's worst case is batch count times the per-request timeout, so the per-request value does most of the bounding. The crawl deadline covers catalogues large enough for batch count itself to grow. |
 | Failed page | Skip it, keep the rest, report the gap | Fail the whole crawl; retry the page in place | The baseline is never pruned, so an unread region is unexamined rather than misread as deleted. Failing the crawl discards pages already charged against the rate-limit budget. Retrying in place spends more budget at the moment the store is least willing to serve it. |
+| End of a failing walk | First batch in which every page fails ends the crawl, keeping earlier pages | Continue until the crawl deadline; cap consecutive missed pages at a fixed count | An unreachable store produces neither a short page nor a ceiling, so an uncapped walk has no other natural stop. A whole failed batch is the clearest signal available, and costs at most one batch of requests. The deadline remains as a backstop rather than the primary stop, since it would spend the entire budget on a store that has already stopped answering. |
+| Where completeness is judged | The crawl reports missed pages; the caller decides | A baseline flag passed into the crawl | Paging rules are identical for both kinds of crawl; only the acceptance rule differs, and it belongs to the caller that knows which kind it asked for. |
 | Baseline crawl | Must be complete; retried in full | Same partial tolerance as later crawls | A variant missing from the baseline is reported as new on the next cycle, so one missing page at startup yields thousands of spurious reports. |
 | Poll cadence | Crawl duration plus configured wait | Fixed period independent of crawl time | Non-overlapping cycles keep a store with slow proxies from multiplying its own load against a limit it is already hitting. |
 | Proxy scope | One pool shared by all stores | A partition per store | Rate limiting attaches to the client address across all of Shopify, so a per-store partition isolates nothing while shrinking the effective pool. |

@@ -39,8 +39,13 @@ proxy rules below; they differ only where a spec names one of them.
 
 - [x] **ACQ-FAIL-001**: The system shall abandon an individual catalogue page request that has not completed within the configured per-request timeout.
 - [ ] **ACQ-FAIL-002**: The system shall abandon a crawl that has not completed within the configured crawl deadline, cancelling any page requests still in flight.
-- [ ] **ACQ-FAIL-003**: If a page request fails during a watch crawl, then the system shall retain the pages that succeeded, record the failed page as missed, and continue the crawl rather than discarding it.
-- [ ] **ACQ-FAIL-004**: When a watch crawl completes with one or more missed pages, the system shall report how many pages were missed.
+- [x] **ACQ-FAIL-003**: If a page request other than the first page's fails during a watch crawl, then the system shall retain the pages that succeeded, record the failed page as missed, and continue the crawl rather than discarding it — except that a page numbered after the crawl's final page, as established by `ACQ-PAGE-003`, shall be disregarded rather than recorded as missed.
+- [x] **ACQ-FAIL-004**: When a watch crawl completes with one or more missed pages, the system shall report, once for that crawl, how many pages were missed and which page numbers they were.
+- [x] **ACQ-FAIL-014**: If the first page request of any crawl fails, then the system shall fail that crawl.
+- [x] **ACQ-FAIL-015**: If every page request in one concurrently issued group of page requests that does not include the first page fails during a crawl, then the system shall end that crawl with the pages read before that group, counting each page of that group as missed, and shall request no further pages for that crawl.
+- [x] **ACQ-FAIL-016**: When a crawl of a store configured with a maximum product count greater than zero misses one or more pages, the system shall not request pages beyond those the maximum product count requires in order to make up the missed products.
+- [x] **ACQ-FAIL-017**: When a watch crawl completes with one or more missed pages, the system shall treat that crawl as succeeded rather than failed for the purposes of counting and reporting consecutive watch crawl failures.
+- [x] **ACQ-FAIL-018**: If the process begins shutting down while a crawl is in progress, then the system shall fail that crawl rather than complete it with missed pages, and shall not examine its products for changes.
 - [x] **ACQ-FAIL-006**: If any page request fails during a baseline crawl, then the system shall treat the entire baseline crawl as failed and shall not establish a partial baseline.
 - [x] **ACQ-FAIL-007**: When a baseline crawl fails, the system shall retry the baseline crawl in full until it completes or the process is shutting down.
 - [x] **ACQ-FAIL-008**: If a watch crawl fails entirely, then the system shall retry on the next cycle rather than ending that store's monitoring.
