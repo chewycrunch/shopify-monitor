@@ -67,6 +67,13 @@ func (pm *ProxyManager) addProxy(proxy Proxy) {
 	pm.size++
 }
 
+// Size reports how many proxies the pool holds.
+func (pm *ProxyManager) Size() int {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	return pm.size
+}
+
 func (pm *ProxyManager) GetProxy() (Proxy, error) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()

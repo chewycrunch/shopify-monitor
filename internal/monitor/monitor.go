@@ -46,9 +46,33 @@ func normalizeBaseURL(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
+// EffectiveWidth is how many pages a crawl may fetch at once, given the
+// configured width and the size of the proxy pool.
+//
+// Rotation wraps, so a batch wider than the pool sends two of its requests
+// through one address at once — the pattern rotation exists to prevent. With no
+// proxies every request already leaves from one address, so the crawl goes one
+// page at a time.
+//
+// @spec ACQ-PROXY-003, ACQ-PROXY-004
+func EffectiveWidth(configured, poolSize int) int {
+	width := configured
+	if poolSize == 0 {
+		width = 1
+	} else if poolSize < width {
+		width = poolSize
+	}
+	return max(width, 1)
+}
+
 // NewMonitor builds a monitor for one store, reporting its changes to notify.
+//
+// The page width is settled here, once, because the pool is loaded before any
+// monitor is built and never changes afterwards. Reloading proxies at runtime
+// would have to revisit this.
 func NewMonitor(url string, notify Notifier, pb *proxy.ProxyManager, pageWorkers, maxProducts int) *Monitor {
 	url = normalizeBaseURL(url)
+	pageWorkers = EffectiveWidth(pageWorkers, pb.Size())
 
 	// Bound once here so every line this monitor logs carries its site.
 	log := slog.Default().With("site", url)
@@ -213,7 +237,17 @@ func (m *Monitor) report(ctx context.Context, e Event) {
 // fetches its pages concurrently: sharing a mutable client field across those
 // goroutines would be a data race, and they each want a different proxy anyway.
 // Safe for concurrent use — ProxyManager.GetProxy holds a mutex.
+//
+// An empty pool goes direct without a word: running without proxies is
+// announced once at startup, and saying it again here would be a line for every
+// page of every crawl.
+//
+// @spec ACQ-PROXY-005
 func (m *Monitor) nextClient() *http.Client {
+	if m.proxyBroker.Size() == 0 {
+		return &http.Client{Timeout: requestTimeout}
+	}
+
 	proxy, err := m.proxyBroker.GetProxy()
 	if err != nil {
 		m.log.Warn("failed to get proxy, using local client", "err", err)
