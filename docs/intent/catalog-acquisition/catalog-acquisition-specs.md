@@ -28,9 +28,10 @@ proxy rules below; they differ only where a spec names one of them.
 
 - [x] **ACQ-PROXY-001**: When issuing a catalogue page request, the system shall draw the next proxy from the shared pool for that individual request, rather than reusing one proxy for a whole crawl.
 - [x] **ACQ-PROXY-002**: The system shall draw proxies for every monitored store from one shared pool, rather than assigning a distinct pool or partition to each store.
-- [ ] **ACQ-PROXY-003**: While the proxy pool holds fewer entries than the configured page concurrency, the system shall issue no more concurrent page requests than there are proxies in the pool.
-- [ ] **ACQ-PROXY-004**: While the proxy pool is empty, the system shall issue catalogue page requests one at a time.
-- [ ] **ACQ-PROXY-005**: While the proxy pool is empty, the system shall report that catalogue requests are using direct connections once at startup, and shall not report it again for each page request.
+- [x] **ACQ-PROXY-003**: While the proxy pool holds at least one entry but fewer entries than the configured page concurrency, the system shall issue no more concurrent page requests within one crawl than there are proxies in the pool.
+- [x] **ACQ-PROXY-004**: While the proxy pool is empty, the system shall issue the page requests of any one crawl one at a time.
+- [x] **ACQ-PROXY-005**: When the process starts with an empty proxy pool, whether because the proxies file is absent or because it holds no entries, the system shall report once, naming the proxies file, that catalogue requests will use direct connections, and shall not report it again for any page request.
+- [x] **ACQ-PROXY-009**: When the process starts with a proxy pool holding fewer entries than the configured page concurrency, the system shall report once for the process both the configured page concurrency and the page concurrency it will use.
 - [x] **ACQ-PROXY-006**: If a proxy entry cannot be parsed into a usable URL, then the system shall report that entry as unusable and issue the request over a direct connection.
 - [x] **ACQ-PROXY-007**: When rendering a proxy as a URL, the system shall include an explicit scheme, and shall percent-encode any credentials it carries.
 - [x] **ACQ-PROXY-008**: While page requests for any store are being issued concurrently, the system shall advance the shared pool's rotation without data races.

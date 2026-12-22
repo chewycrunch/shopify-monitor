@@ -108,13 +108,14 @@ func destinationFor(cfg config.Config, destinations *webhook.Registry, store con
 
 // loadProxies reads path into a ProxyManager. A missing file yields an empty
 // manager rather than an error — monitors then run over direct connections.
+// It does not report that itself: a file of only comments is the same
+// condition, and reportProxyPool speaks for both.
 func loadProxies(path string) (*proxy.ProxyManager, error) {
 	pm := proxy.NewProxyManager(50)
 
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			slog.Warn("no proxy file, using direct connections", "path", path)
 			return pm, nil
 		}
 		return nil, fmt.Errorf("open proxy file: %w", err)
@@ -126,6 +127,25 @@ func loadProxies(path string) (*proxy.ProxyManager, error) {
 	}
 
 	return pm, nil
+}
+
+// reportProxyPool says once, at startup, what the proxy pool means for every
+// crawl: whether requests go direct, and whether the pool narrows the
+// configured page width. Once per process rather than per monitor, because
+// every store shares the pool and the setting.
+//
+// @spec ACQ-PROXY-005, ACQ-PROXY-009
+func reportProxyPool(log *slog.Logger, path string, poolSize, pageWorkers int) {
+	if poolSize == 0 {
+		log.Warn("no proxies, using direct connections", "path", path)
+	}
+	if effective := monitor.EffectiveWidth(pageWorkers, poolSize); effective < pageWorkers {
+		log.Info("page concurrency narrowed to the proxy pool",
+			"configured", pageWorkers,
+			"effective", effective,
+			"proxies", poolSize,
+		)
+	}
 }
 
 // newLogHandler builds the slog handler for MONITOR_LOG_FORMAT.
@@ -196,6 +216,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	reportProxyPool(slog.Default(), cfg.ProxiesFile, shopifyProxyBroker.Size(), cfg.PageWorkers)
 
 	// One registry for the process: a webhook's limits are imposed per webhook,
 	// so two stores naming the same one have to share the queue and the pacing

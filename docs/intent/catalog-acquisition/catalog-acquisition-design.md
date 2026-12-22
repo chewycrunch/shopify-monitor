@@ -202,6 +202,19 @@ With no proxies at all, every request already leaves from one address, so batch
 width collapses to one: concurrency cannot spread what has nowhere to spread,
 and a burst from a single address is the fastest way to a `429`.
 
+The pool is read once at startup and never changes while the process runs, so
+the effective width is settled once per store when its monitor is built rather
+than recomputed for every batch. Reloading proxies at runtime would invalidate
+this, and would have to recompute it.
+
+When the pool narrows the configured width, that is reported once at startup,
+naming both values: an operator who set a width and sees crawls slower than
+expected should not have to infer that the pool overrode it.
+
+This bounds a single crawl, not the process. Several stores crawling at once
+each spend up to their width against the same pool, so their requests can still
+coincide on one address — see Deferred.
+
 ### A crawl is bounded in time
 
 Concurrency already bounds most of this: a batch takes as long as its slowest
@@ -302,10 +315,13 @@ mutex-guarded.
 
 Proxies are optional. An empty or absent pool yields direct connections rather
 than an error — correct for a first run, and viable for small catalogues, though
-it forfeits the address spread a full crawl depends on. Running without proxies
-is reported once at startup rather than per request, so the condition is visible
-without a warning for every page of every crawl. A proxy that is present but
-unusable is a different fault and is reported each time it occurs.
+it forfeits the address spread a full crawl depends on. A proxies file that is
+missing and one that exists but holds no entries — a freshly seeded template of
+comments, say — are the same condition and are treated alike. Running without
+proxies is reported once at startup, naming the file, rather than per request,
+so the condition is visible without a warning for every page of every crawl. A
+proxy that is present but unusable is a different fault and is reported each
+time it occurs.
 
 Entries are `host:port` or `host:port:user:pass`. Proxy URLs are always built
 with an explicit scheme: a bare `host:port` parses without error into a URL
@@ -339,6 +355,7 @@ Consecutive failures are counted and reported, and recovery is reported once.
 | Catalogue coverage | Full walk every cycle | First page only; first page frequently plus full walk rarely | Publication ordering means a restock never surfaces near the top, so a partial read cannot observe most restocks. Tiered polling would make restock latency depend on catalogue position — the property this project exists to remove. |
 | Termination | Stop on first short page, trusted | Fixed page cap; product-count cross-check | The endpoint reports no total. It serves an empty page past the end and 400s on an absurd one, so the walk is self-terminating and a cap would only add a failure mode. No independent count exists to cross-check a short page against. |
 | Page fetching | Concurrent batches | Sequential | Sequential concentrates a dozen rapid requests on one address, and stretches the crawl long enough for publication-order drift to hide products. |
+| When batch width is settled | Once per store, when its monitor is built | Recomputed for every batch from the live pool | The pool does not change after startup, so recomputing would only re-derive the same number on every batch of every crawl. |
 | Batch width | Smaller of configured width and pool size; one when no proxies | Configured width as given | Rotation wraps, so a batch wider than the pool puts several simultaneous requests on one address — the pattern rotation exists to prevent. |
 | Crawl duration | Tight per-request timeout, with a whole-crawl deadline as backstop | A single generous crawl deadline; per-request timeouts alone | Concurrency means a crawl's worst case is batch count times the per-request timeout, so the per-request value does most of the bounding. The crawl deadline covers catalogues large enough for batch count itself to grow. |
 | Failed page | Skip it, keep the rest, report the gap | Fail the whole crawl; retry the page in place | The baseline is never pruned, so an unread region is unexamined rather than misread as deleted. Failing the crawl discards pages already charged against the rate-limit budget. Retrying in place spends more budget at the moment the store is least willing to serve it. |
@@ -370,11 +387,18 @@ Consecutive failures are counted and reported, and recovery is reported once.
    change was not determined; every sampled product carried an identical value
    from a bulk republish. It would not help ordering, since `order` is ignored,
    but it could cheapen diffing.
-5. **Monitored stores are not staggered.** Every store issues its baseline
-   crawl the moment monitoring begins, so startup produces a burst against the
-   shared pool proportional to the number of stores. Harmless at the current
-   store count and pool size; it scales the wrong way.
-6. **Empty-page overshoot is unmeasured against the rate limit.** Speculative
+5. **Concurrency is bounded per crawl, not across stores.** Every store issues
+   its baseline crawl the moment monitoring begins, and stores then poll on
+   independent intervals, so their crawls overlap freely. Batch width keeps one
+   crawl from doubling up on an address, but two stores crawling at once can
+   still put simultaneous requests through the same proxy — or, with no proxies,
+   several crawls through the one local address. Bounding this needs a request
+   budget shared by every store rather than a width per crawl. Harmless at the
+   current store count and pool size; it scales the wrong way.
+6. **Duplicate proxy entries count twice.** Batch width counts entries as the
+   proxies file lists them, so one proxy listed twice lets a batch send two
+   simultaneous requests through it. The file is not checked for duplicates.
+7. **Empty-page overshoot is unmeasured against the rate limit.** Speculative
    read-ahead issues requests past the end of the catalogue. They are cheap in
    bytes; whether they count toward the request budget is untested.
 
