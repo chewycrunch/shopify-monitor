@@ -56,7 +56,8 @@ func startMonitorService(ctx context.Context, wg *sync.WaitGroup, cfg config.Con
 
 		go func() {
 			defer wg.Done()
-			m := monitor.NewMonitor(store.URL, dest, proxyManager, cfg.PageWorkers, store.MaxProducts)
+			m := monitor.NewMonitor(store.URL, dest, proxyManager, cfg.PageWorkers, store.MaxProducts,
+				time.Duration(cfg.CrawlTimeout)*time.Millisecond)
 
 			// Retry rather than give up: the baseline fetch goes through the
 			// same rotating proxies as every later one, so a single timeout

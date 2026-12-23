@@ -28,4 +28,5 @@ the environment that applies to a store which sets none of its own.
 - [x] **CFG-VALID-009**: The system shall not contact a store or a webhook in order to validate the stores file.
 - [x] **CFG-VALID-010**: Where a store sets `max_products` to zero, the system shall apply zero to that store rather than treating the field as unset and applying the global default.
 - [x] **CFG-VALID-011**: If the stores file cannot be parsed as TOML at all, then the system shall report the file and the position of the fault and shall not start monitoring.
+- [x] **CFG-VALID-013**: If the configured crawl timeout is not a positive whole number of milliseconds, then the system shall report the setting's name and the offending value and shall not start monitoring.
 - [x] **CFG-VALID-012**: If the stores file's first non-blank, non-comment line is a comma-separated list of field names rather than TOML, then the system shall report that the file is in the retired comma-separated format and shall not start monitoring, in preference to reporting it as a parse fault.

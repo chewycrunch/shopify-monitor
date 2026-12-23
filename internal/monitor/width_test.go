@@ -116,7 +116,7 @@ func TestCrawlConcurrencyIsBoundedByThePool(t *testing.T) {
 	// Two entries addressing the same test server, which also plays the proxy.
 	pool := poolOf(t, "127.0.0.1:"+u.Port(), "localhost:"+u.Port())
 
-	m := NewMonitor(srv.URL, nil, pool, 5, 0)
+	m := NewMonitor(srv.URL, nil, pool, 5, 0, 0)
 	if err := m.InitializeVariants(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestCrawlConcurrencyIsBoundedByThePool(t *testing.T) {
 func TestCrawlIsSerialWithoutProxies(t *testing.T) {
 	srv, peak := slowShop(t, 4)
 
-	m := NewMonitor(srv.URL, nil, proxy.NewProxyManager(0), 5, 0)
+	m := NewMonitor(srv.URL, nil, proxy.NewProxyManager(0), 5, 0, 0)
 	if err := m.InitializeVariants(context.Background()); err != nil {
 		t.Fatal(err)
 	}

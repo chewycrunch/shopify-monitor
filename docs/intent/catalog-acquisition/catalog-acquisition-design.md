@@ -219,8 +219,7 @@ coincide on one address — see Deferred.
 
 Concurrency already bounds most of this: a batch takes as long as its slowest
 page rather than the sum of its pages, so a crawl's worst case is the number of
-batches times the per-request timeout — three batches for the largest catalogue
-monitored, not twelve.
+batches times the per-request timeout times the attempts a page is allowed.
 
 The per-request timeout is therefore the primary bound, and it is set tight: a
 proxy that cannot deliver roughly a megabyte of JSON within it is not slow, it
@@ -228,12 +227,38 @@ is failing, and the crawl is better off recording the page as missed and moving
 on.
 
 A deadline over the whole crawl remains as a backstop, because batch count grows
-with catalogue size and a large enough catalogue would otherwise multiply the
-per-request bound without limit. Cancelling it cancels every request still in
-flight.
+with catalogue size and retries multiply it: a crawl of a few dozen pages whose
+proxies have all gone slow can spend many minutes before every page has used its
+attempts. Because a poll cycle is a crawl followed by a wait, the deadline also
+bounds how long a store can go unpolled.
 
-Because a poll cycle is a crawl followed by a wait, this deadline also bounds
-how long a store can go unpolled.
+The deadline is one global setting, two minutes by default — far above a healthy
+crawl, which takes seconds, and well below the worst case of a slow one. It is a
+backstop rather than a tuning control, so one value serves every store; a store
+whose catalogue genuinely needs longer is the case that would justify a
+per-store override, and none does yet.
+
+**A watch crawl that reaches the deadline ends with what it has read** rather
+than failing. Every request still in flight is cancelled. Pages already read are
+as valid as on any other crawl, and discarding them would waste requests already
+charged against the rate-limit budget — the same reasoning that lets a failed
+page be skipped. Pages of the cut-off batch that did not complete are counted as
+missed, since the crawl knows exactly which they were. The pages after that
+batch were never reached; their number is unknown, because an uncapped crawl
+does not know where the catalogue ends, so they are not counted as missed.
+Instead the crawl reports that it reached the deadline and the last page it
+read. The unread remainder is examined on a later cycle. Like any crawl that
+completes with gaps, it counts as a success rather than a failure. A crawl that
+reaches the deadline before its first page has been read has nothing to stand on
+and fails, as any crawl without its first page does.
+
+A baseline crawl that reaches the deadline has missed pages by definition and is
+retried in full, like any incomplete baseline.
+
+The deadline is distinct from shutdown, though both cancel the same requests:
+shutdown fails the crawl because the process is stopping and nothing will act on
+the result; the deadline ends it because the store is slow, and the monitor will
+act on what it read.
 
 ### A failed page is retried before it counts as failed
 
@@ -358,6 +383,8 @@ Consecutive failures are counted and reported, and recovery is reported once.
 | When batch width is settled | Once per store, when its monitor is built | Recomputed for every batch from the live pool | The pool does not change after startup, so recomputing would only re-derive the same number on every batch of every crawl. |
 | Batch width | Smaller of configured width and pool size; one when no proxies | Configured width as given | Rotation wraps, so a batch wider than the pool puts several simultaneous requests on one address — the pattern rotation exists to prevent. |
 | Crawl duration | Tight per-request timeout, with a whole-crawl deadline as backstop | A single generous crawl deadline; per-request timeouts alone | Concurrency means a crawl's worst case is batch count times the per-request timeout, so the per-request value does most of the bounding. The crawl deadline covers catalogues large enough for batch count itself to grow. |
+| Watch crawl reaching the deadline | End with the pages read; count the cut-off batch's unfinished pages as missed; report the deadline and last page read | Fail the crawl | The pages read are valid, and failing would discard requests already charged against the rate-limit budget. Pages beyond the cut-off batch are not counted as missed because their number is unknown on an uncapped crawl. |
+| Crawl deadline scope | One global setting, 2 minutes by default | A global default with a per-store override in the stores file | The deadline is a backstop, not a tuning control, so one value serves every store. A per-store override adds a stores-file field and its validation for a need no store has yet shown. |
 | Failed page | Skip it, keep the rest, report the gap | Fail the whole crawl; retry the page in place | The baseline is never pruned, so an unread region is unexamined rather than misread as deleted. Failing the crawl discards pages already charged against the rate-limit budget. Retrying in place spends more budget at the moment the store is least willing to serve it. |
 | End of a failing walk | First batch in which every page fails ends the crawl, keeping earlier pages | Continue until the crawl deadline; cap consecutive missed pages at a fixed count | An unreachable store produces neither a short page nor a ceiling, so an uncapped walk has no other natural stop. A whole failed batch is the clearest signal available, and costs at most one batch of requests. The deadline remains as a backstop rather than the primary stop, since it would spend the entire budget on a store that has already stopped answering. |
 | Where completeness is judged | The crawl reports missed pages; the caller decides | A baseline flag passed into the crawl | Paging rules are identical for both kinds of crawl; only the acceptance rule differs, and it belongs to the caller that knows which kind it asked for. |
