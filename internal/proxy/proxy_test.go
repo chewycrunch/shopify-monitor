@@ -62,10 +62,12 @@ func TestLoadProxiesRejectsMalformed(t *testing.T) {
 	}
 }
 
-// main shares one manager across every site's goroutine, so GetProxy is called
-// concurrently in production. Run under -race; without the mutex this trips on
-// the rotation counter.
-func TestGetProxyConcurrent(t *testing.T) {
+// main shares one manager across every site's goroutine, so Draw is
+// called concurrently in production. Run under -race; without the mutex this
+// trips on the rotation counter.
+//
+// @spec ACQ-PROXY-008
+func TestDrawConcurrent(t *testing.T) {
 	pm, err := loadString(t, "a.com:1\nb.com:2\nc.com:3\n")
 	if err != nil {
 		t.Fatal(err)
@@ -77,8 +79,9 @@ func TestGetProxyConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 200; j++ {
-				if _, err := pm.GetProxy(); err != nil {
-					t.Error(err)
+				got := pm.Draw(2)
+				if len(got) == 0 {
+					t.Error("drew nothing from a pool with nothing resting")
 					return
 				}
 			}
@@ -120,10 +123,10 @@ func TestStringifyParsesToUsableProxyURL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 2; i++ {
-		p, err := pm.GetProxy()
-		if err != nil {
-			t.Fatal(err)
+	for _, a := range pm.Draw(2) {
+		p, ok := a.Proxy()
+		if !ok {
+			t.Fatal("drew the local address from a pool of proxies")
 		}
 
 		u, err := url.Parse(p.Stringify())

@@ -50,7 +50,7 @@ proxy rules below; they differ only where a spec names one of them.
 - [x] **ACQ-FAIL-014**: If the first page request of any crawl fails, then the system shall fail that crawl.
 - [x] **ACQ-FAIL-015**: If every page request in one concurrently issued group of page requests that does not include the first page fails during a crawl, then the system shall end that crawl with the pages read before that group, counting each page of that group as missed, and shall request no further pages for that crawl.
 - [x] **ACQ-FAIL-016**: When a crawl of a store configured with a maximum product count greater than zero misses one or more pages, the system shall not request pages beyond those the maximum product count requires in order to make up the missed products.
-- [x] **ACQ-FAIL-017**: When a watch crawl completes with one or more missed pages, or completes because it reached the crawl deadline, the system shall treat that crawl as succeeded rather than failed for the purposes of counting and reporting consecutive watch crawl failures.
+- [x] **ACQ-FAIL-017**: When a watch crawl completes with one or more missed pages, or completes because it reached the crawl deadline or because no address was available for its next group of page requests, the system shall treat that crawl as succeeded rather than failed for the purposes of counting and reporting consecutive watch crawl failures.
 - [x] **ACQ-FAIL-018**: If the process begins shutting down while a crawl is in progress, then the system shall fail that crawl rather than complete it with missed pages, and shall not examine its products for changes, including where the crawl deadline is reached at the same moment.
 - [x] **ACQ-FAIL-006**: If any page request fails during a baseline crawl, then the system shall treat the entire baseline crawl as failed and shall not establish a partial baseline.
 - [x] **ACQ-FAIL-007**: When a baseline crawl fails, the system shall retry the baseline crawl in full until it completes or the process is shutting down.
@@ -60,6 +60,26 @@ proxy rules below; they differ only where a spec names one of them.
 - [x] **ACQ-FAIL-011**: If a catalogue page request fails, then the system shall retry that page, drawing a different proxy for each attempt, before treating the page as failed.
 - [x] **ACQ-FAIL-012**: When a catalogue page has failed every permitted attempt, the system shall report how many attempts were made.
 - [x] **ACQ-FAIL-013**: If a catalogue page is refused because it lies beyond the endpoint's pagination limit, then the system shall not retry that page.
+
+## Resting rate-limited addresses
+
+An *address* is a proxy in the pool or, when the pool is empty, the local
+address that direct connections leave from. An address is *available* while it
+is not resting.
+
+- [x] **ACQ-REST-001**: When a page request is answered with HTTP 429, the system shall mark the address drawn for that request as resting for seven minutes from that response — the pool entry drawn, even where that entry could not be used and the request left over a direct connection.
+- [x] **ACQ-REST-002**: While an address is resting, the system shall issue no page request through it for any store.
+- [x] **ACQ-REST-003**: When an address's rest ends, the system shall return it to rotation without operator action.
+- [x] **ACQ-REST-004**: If a page request is answered with HTTP 429 through an address that is already resting, then the system shall leave the end of that address's rest unchanged.
+- [x] **ACQ-REST-005**: The system shall mark an address as resting only in response to HTTP 429, and shall treat every other refused response as an ordinary page failure.
+- [x] **ACQ-REST-006**: When issuing a concurrently issued group of page requests, the system shall issue no more requests than there are available addresses at that moment, and shall draw a distinct available address for each request in the group.
+- [x] **ACQ-REST-007**: If no address is available when a further attempt at a page would be made, then the system shall treat that page as failed after the attempts already made.
+- [x] **ACQ-REST-008**: If no address is available when a crawl that has read its first page would issue its next concurrently issued group of page requests, then the system shall complete that crawl with the pages already read and shall not record the pages it did not issue as missed.
+- [x] **ACQ-REST-009**: If no address is available when a crawl would issue its first page, then the system shall skip that crawl without examining any products, shall not count it as a failure for the purposes of counting and reporting consecutive failures, neither incrementing nor resetting that count, shall report it at debug level only, and shall begin that store's next crawl after its configured interval.
+- [x] **ACQ-REST-010**: If a baseline crawl that has read its first page completes without issuing every page because no address was available, then the system shall treat that baseline crawl as failed.
+- [x] **ACQ-REST-011**: When an address begins resting, the system shall report once, identifying the address by host and port without any credentials it carries, the time at which it will return to rotation.
+- [x] **ACQ-REST-012**: When an address whose rest has ended is next considered for a draw, the system shall report once that it has returned to rotation and the time its rest ended.
+- [x] **ACQ-REST-013**: When a watch crawl completes because no address was available for its next group of page requests, the system shall report, once for that crawl, that it stopped for want of an available address and the highest-numbered page it read.
 
 ## Poll cadence
 

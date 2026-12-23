@@ -251,6 +251,8 @@ func TestMissedPageReportGivesTheMostAttempts(t *testing.T) {
 	m := recordingMonitor(hang.URL, rec)
 	m.pageWorkers = 2
 	m.crawlTimeout = testDeadline
+	// Two addresses per batch regardless of the pool, so pages 3 and 4 share one.
+	m.draw = direct(hang)
 
 	watchUntil(t, m, func() bool {
 		pages, _ := seen.snapshot()

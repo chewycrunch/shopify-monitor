@@ -70,8 +70,14 @@ func startMonitorService(ctx context.Context, wg *sync.WaitGroup, cfg config.Con
 				if ctx.Err() != nil {
 					return
 				}
-				slog.Warn("initialize failed, retrying",
-					"site", m.Url, "attempt", attempt, "err", err)
+				// Every address resting is the process waiting out a 429, not
+				// this store failing; the pool has already said so once.
+				if errors.Is(err, monitor.ErrNoAddress) {
+					slog.Debug("baseline skipped, no address available", "site", m.Url)
+				} else {
+					slog.Warn("initialize failed, retrying",
+						"site", m.Url, "attempt", attempt, "err", err)
+				}
 
 				select {
 				case <-ctx.Done():

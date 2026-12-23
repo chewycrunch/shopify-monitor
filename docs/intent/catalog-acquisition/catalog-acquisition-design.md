@@ -202,10 +202,19 @@ With no proxies at all, every request already leaves from one address, so batch
 width collapses to one: concurrency cannot spread what has nowhere to spread,
 and a burst from a single address is the fastest way to a `429`.
 
-The pool is read once at startup and never changes while the process runs, so
-the effective width is settled once per store when its monitor is built rather
-than recomputed for every batch. Reloading proxies at runtime would invalidate
-this, and would have to recompute it.
+The pool's membership is read once at startup and never changes while the
+process runs, so the effective width is settled once per store when its monitor
+is built rather than recomputed for every batch. Reloading proxies at runtime
+would invalidate this, and would have to recompute it.
+
+Which members are *available* does change: a proxy resting after a `429` (see
+Proxy Rotation) is in the pool but must not be used. The settled width is
+therefore a ceiling, and each batch is further narrowed to the number of
+addresses available when it is issued. A batch never draws more addresses than
+are available, so resting entries are what shrink a crawl, not doubled-up
+requests on the ones that remain. The walk advances by the pages a batch actually
+issued, not by its ceiling: a narrowed batch followed by one that starts a full
+ceiling later would skip pages without recording them as missed.
 
 When the pool narrows the configured width, that is reported once at startup,
 naming both values: an operator who set a width and sees crawls slower than
@@ -352,6 +361,70 @@ Entries are `host:port` or `host:port:user:pass`. Proxy URLs are always built
 with an explicit scheme: a bare `host:port` parses without error into a URL
 whose host is empty, producing a transport that silently dials nothing.
 
+### A rate-limited address is rested
+
+A `429` is a statement about the address the request left from, not about the
+store that sent it: the limit spans every Shopify storefront, and continuing to
+use the address during its cooldown extends the cooldown (see Rate Limiting).
+So a `429` takes that address out of rotation for every store at once.
+
+When a request through a proxy is answered with `429`, the pool marks that proxy
+as resting for seven minutes — the measured recovery time with no requests,
+rounded up — and rotation skips it until the rest ends, after which it rejoins
+the rotation on its own. The page is otherwise treated as any failed attempt:
+the retry draws a different proxy, so the page usually still succeeds this
+cycle.
+
+Running without proxies is the same rule applied to one address. The local
+address is the only entry, and a `429` rests it, so every store stops issuing
+requests until it recovers. That is correct rather than drastic: the local
+address is exactly what Shopify is penalising, and every store would be spending
+it.
+
+The rest is fixed rather than escalating. A second trip soon after recovery was
+observed, which argues for lengthening the rest on a repeat, but a fixed rest
+already removes the behaviour that caused it — continuing to send through a
+penalised address — and an escalation schedule would be tuned on a single
+observation. It is recorded as deferred.
+
+**When no address is available, the crawl does not wait.** A page that cannot
+draw an available address is not requested; the crawl stops issuing pages and
+ends with what it has, as it would at the crawl deadline. A crawl that cannot
+issue its first page fails, and a baseline that stops short is retried in full,
+by the same rules. Waiting would hold the store's poll loop for up to the full
+rest — longer than the crawl deadline allows — to spend an address the moment it
+recovers, which is when it is most fragile. The store tries again on its next
+cycle instead.
+
+**A crawl that cannot begin is skipped, not failed.** If no address is
+available when a crawl would issue its first page, nothing has gone wrong with
+the store; the process is resting. Counting it as a failure would, while the
+local address rests, report a failure for every store on every cycle for seven
+minutes. The skipped cycle is noted at debug level and does not touch the
+consecutive-failure count. A crawl whose first page was issued and failed — even
+for want of an address on a retry — is still a failure.
+
+A rest begins at the first `429` through an address and is not extended by
+others. Requests already in flight through that address when it began resting
+may also come back `429`; they were sent before the rest and say nothing new.
+
+Addresses for a batch are handed out together, in one indivisible draw of up to
+the batch's width, and that draw never includes a resting entry. Two stores
+drawing at once can still be handed the same addresses — concurrency across
+stores is not bounded (see Deferred) — but no store is ever handed an address
+that is resting.
+
+Only `429` rests an address. Other refusals are ordinary failures: whether they
+mean anything about the address is not established. The rest is always seven
+minutes; whether Shopify's `429` on this endpoint carries a `Retry-After` worth
+honouring has not been checked, and it is recorded as deferred. Rest state lives
+in memory and is forgotten on restart, like the rest of the process's state.
+
+Resting is reported once per rest, naming the proxy by host and port — never its
+credentials — and when it rejoins rotation; rejoining is reported once too. A
+crawl that stopped after its first page for want of an available address
+reports that once, alongside the last page it read.
+
 ## Poll Cadence
 
 A store's cycle is a crawl followed by a wait, in sequence. The interval between
@@ -380,7 +453,12 @@ Consecutive failures are counted and reported, and recovery is reported once.
 | Catalogue coverage | Full walk every cycle | First page only; first page frequently plus full walk rarely | Publication ordering means a restock never surfaces near the top, so a partial read cannot observe most restocks. Tiered polling would make restock latency depend on catalogue position — the property this project exists to remove. |
 | Termination | Stop on first short page, trusted | Fixed page cap; product-count cross-check | The endpoint reports no total. It serves an empty page past the end and 400s on an absurd one, so the walk is self-terminating and a cap would only add a failure mode. No independent count exists to cross-check a short page against. |
 | Page fetching | Concurrent batches | Sequential | Sequential concentrates a dozen rapid requests on one address, and stretches the crawl long enough for publication-order drift to hide products. |
-| When batch width is settled | Once per store, when its monitor is built | Recomputed for every batch from the live pool | The pool does not change after startup, so recomputing would only re-derive the same number on every batch of every crawl. |
+| When batch width is settled | Once per store, when its monitor is built, as a ceiling; each batch further narrowed to the addresses available | Recomputed for every batch from the pool size | Pool membership does not change after startup, so the ceiling never needs recomputing. Availability does, as entries rest after a `429`, and only the per-batch narrowing has to see it. |
+| Response to a `429` | Rest the address for every store, seven minutes | Back off the store that received it; retry immediately through another proxy and nothing more | The limit attaches to the address across all of Shopify, so backing off one store protects nothing while the others keep spending the penalised address. Using it again during its cooldown extends the cooldown. |
+| Rest length | Fixed at seven minutes | Escalating on repeated trips; configurable | Seven minutes is the measured recovery, rounded up. Escalation would be tuned on one observation. A setting would invite shortening it below the recovery it exists to wait out. |
+| No address available | End the crawl with what it has | Wait for the first address to recover | Waiting holds the store's poll loop for up to the whole rest, exceeding the crawl deadline, and spends the address the moment it recovers. |
+| A crawl with no address for its first page | Skipped: not a failure, noted at debug | Counted as a failed crawl | While the local address rests, counting it would log a failure for every store on every cycle for the whole rest, burying the single line that explains it. |
+| Running without proxies | The local address rests like any proxy | Ignore `429` when direct; a separate process-wide pause | It is one rule with one address. The local address is what Shopify is penalising, and every store would otherwise keep spending it. |
 | Batch width | Smaller of configured width and pool size; one when no proxies | Configured width as given | Rotation wraps, so a batch wider than the pool puts several simultaneous requests on one address — the pattern rotation exists to prevent. |
 | Crawl duration | Tight per-request timeout, with a whole-crawl deadline as backstop | A single generous crawl deadline; per-request timeouts alone | Concurrency means a crawl's worst case is batch count times the per-request timeout, so the per-request value does most of the bounding. The crawl deadline covers catalogues large enough for batch count itself to grow. |
 | Watch crawl reaching the deadline | End with the pages read; count the cut-off batch's unfinished pages as missed; report the deadline and last page read | Fail the crawl | The pages read are valid, and failing would discard requests already charged against the rate-limit budget. Pages beyond the cut-off batch are not counted as missed because their number is unknown on an uncapped crawl. |
@@ -399,10 +477,12 @@ Consecutive failures are counted and reported, and recovery is reported once.
 
 ### Deferred
 
-1. **No `429`-specific handling.** A rate-limited response is treated as any
-   other page failure. Given the measured compounding penalty, an address that
-   returns `429` should be rested for minutes and skipped by the pool
-   meanwhile; the pool has no concept of a cooling entry.
+1. **The rest after a `429` does not escalate.** A second trip soon after a
+   recovery was observed once; lengthening the rest on a repeat would answer it,
+   but one observation is too little to tune a schedule on, and a fixed rest
+   already stops the continued use that compounds the penalty. Whether the
+   `429` carries a `Retry-After` header worth honouring instead has not been
+   checked against live responses.
 2. **Bandwidth is unbounded by design.** A full walk per cycle scales with
    catalogue size times poll frequency. Whether the payload can be narrowed at
    the source — the response is dominated by fields never read — is unverified.
