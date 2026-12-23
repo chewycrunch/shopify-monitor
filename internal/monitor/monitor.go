@@ -37,6 +37,10 @@ type Monitor struct {
 	// no deadline; configuration never supplies zero.
 	crawlTimeout time.Duration
 	log          *slog.Logger
+
+	// draw replaces the pool as the source of addresses when set. Tests use it
+	// to script availability; it is nil otherwise.
+	draw Draw
 }
 
 // Every request carries a deadline: a hung proxy would otherwise park a crawl
@@ -96,7 +100,7 @@ func (m *Monitor) crawl(ctx context.Context) (Crawl, error) {
 		ctx, cancel = context.WithTimeout(ctx, m.crawlTimeout)
 		defer cancel()
 	}
-	return FetchAllProducts(ctx, m.Url, m.nextClient, m.pageWorkers, m.maxProducts)
+	return FetchAllProducts(ctx, m.Url, m.leases, m.pageWorkers, m.maxProducts)
 }
 
 // InitializeVariants establishes the store's baseline from one complete crawl.
@@ -107,7 +111,10 @@ func (m *Monitor) crawl(ctx context.Context) (Crawl, error) {
 // that stopped at its deadline is refused for the same reason even when
 // nothing was in flight to miss: the pages it never reached are absent too.
 //
-// @spec ACQ-FAIL-006, ACQ-FAIL-022
+// A crawl with no address even for its first page returns ErrNoAddress, which
+// the caller treats as a skip rather than a failure.
+//
+// @spec ACQ-FAIL-006, ACQ-FAIL-022, ACQ-REST-009, ACQ-REST-010
 func (m *Monitor) InitializeVariants(ctx context.Context) error {
 	m.log.Info("initializing variants")
 	crawl, err := m.crawl(ctx)
@@ -119,6 +126,11 @@ func (m *Monitor) InitializeVariants(ctx context.Context) error {
 	}
 	if crawl.DeadlineReached {
 		return fmt.Errorf("baseline crawl reached its %v deadline after page %d", m.crawlTimeout, crawl.LastPage)
+	}
+	// Not ErrNoAddress: this crawl began, so stopping short is a failure, and
+	// the startup loop must not mistake it for a skip.
+	if crawl.NoAddress {
+		return fmt.Errorf("baseline crawl stopped after page %d: every address is resting", crawl.LastPage)
 	}
 	if len(crawl.Missed) > 0 {
 		return fmt.Errorf("baseline crawl missed %d pages %v: %w",
@@ -168,7 +180,11 @@ func missedPageNumbers(missed []MissedPage) []int {
 // ends a run of failures rather than extending one, and its gaps are reported
 // once, on their own lines.
 //
-// @spec ACQ-FAIL-004, ACQ-FAIL-017, ACQ-FAIL-018, ACQ-FAIL-020
+// A crawl that could not begin because every address is resting is skipped:
+// the store is fine, the process is resting, and counting it as a failure would
+// report one for every store on every cycle until the rest ends.
+//
+// @spec ACQ-FAIL-004, ACQ-FAIL-017, ACQ-FAIL-018, ACQ-FAIL-020, ACQ-REST-009, ACQ-REST-013
 func (m *Monitor) StartWatching(ctx context.Context, duration time.Duration) error {
 	if !sleepCtx(ctx, duration) {
 		return ctx.Err()
@@ -191,6 +207,14 @@ func (m *Monitor) StartWatching(ctx context.Context, duration time.Duration) err
 			// Give up only if the context is done — that is a real shutdown.
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+
+			if errors.Is(err, ErrNoAddress) {
+				m.log.Debug("crawl skipped, no address available")
+				if !sleepCtx(ctx, duration) {
+					return ctx.Err()
+				}
+				continue
 			}
 
 			failures++
@@ -225,6 +249,11 @@ func (m *Monitor) StartWatching(ctx context.Context, duration time.Duration) err
 			for _, p := range crawl.Missed {
 				m.log.Debug("missed page", "page", p.Page, "attempts", p.Attempts, "err", p.Err)
 			}
+		}
+		if crawl.NoAddress {
+			m.log.Warn("crawl stopped, no address available",
+				"last_page", crawl.LastPage,
+			)
 		}
 		if crawl.DeadlineReached {
 			m.log.Warn("crawl reached deadline",
@@ -280,39 +309,58 @@ func (m *Monitor) report(ctx context.Context, e Event) {
 	}
 }
 
-// nextClient returns a client bound to the next proxy in the rotation, or a
-// direct one if no proxy is usable.
+// leases draws up to n addresses for one batch of requests, each with a client
+// that sends through it and a way to rest it after a 429.
 //
-// It returns a client rather than assigning one to the Monitor because a crawl
+// It returns clients rather than assigning one to the Monitor because a crawl
 // fetches its pages concurrently: sharing a mutable client field across those
-// goroutines would be a data race, and they each want a different proxy anyway.
-// Safe for concurrent use — ProxyManager.GetProxy holds a mutex.
+// goroutines would be a data race, and they each want a different address
+// anyway. Safe for concurrent use — the pool holds a mutex.
 //
-// An empty pool goes direct without a word: running without proxies is
+// @spec ACQ-REST-001
+func (m *Monitor) leases(n int) []Lease {
+	if m.draw != nil {
+		return m.draw(n)
+	}
+
+	addrs := m.proxyBroker.Draw(n)
+	out := make([]Lease, len(addrs))
+	for i, a := range addrs {
+		out[i] = Lease{
+			Client: m.clientFor(a),
+			// The address drawn is what rests, even when its entry was
+			// unusable and the request left directly.
+			Rest: func() { m.proxyBroker.Rest(a) },
+		}
+	}
+	return out
+}
+
+// clientFor returns a client that sends through a, or a direct one if a is the
+// local address or its proxy cannot be used.
+//
+// The local address goes direct without a word: running without proxies is
 // announced once at startup, and saying it again here would be a line for every
-// page of every crawl.
+// page of every crawl. An unusable proxy is a fault in the file and is reported
+// each time.
 //
-// @spec ACQ-PROXY-005
-func (m *Monitor) nextClient() *http.Client {
-	if m.proxyBroker.Size() == 0 {
+// @spec ACQ-PROXY-005, ACQ-PROXY-006
+func (m *Monitor) clientFor(a proxy.Address) *http.Client {
+	p, ok := a.Proxy()
+	if !ok {
 		return &http.Client{Timeout: requestTimeout}
 	}
 
-	proxy, err := m.proxyBroker.GetProxy()
-	if err != nil {
-		m.log.Warn("failed to get proxy, using local client", "err", err)
-		return &http.Client{Timeout: requestTimeout}
-	}
-
-	proxyUrl, err := url.Parse(proxy.Stringify())
-	if err != nil {
-		m.log.Warn("failed to parse proxy url, using local client", "err", err)
+	raw := p.Stringify()
+	proxyURL, err := url.Parse(raw)
+	if raw == "" || err != nil {
+		m.log.Warn("failed to parse proxy url, using local client", "proxy", a.String(), "err", err)
 		return &http.Client{Timeout: requestTimeout}
 	}
 
 	return &http.Client{
 		Timeout:   requestTimeout,
-		Transport: &http.Transport{Proxy: http.ProxyURL(proxyUrl)},
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
 	}
 }
 
@@ -321,6 +369,29 @@ func (m *Monitor) nextClient() *http.Client {
 // indistinguishable from a malformed one — the difference is that this only
 // counts as the end of the catalogue on a page after the first.
 var errPastPageLimit = errors.New("beyond the endpoint's pagination limit")
+
+// errRateLimited reports a 429: the address the request left from is being
+// penalised, across every Shopify store.
+var errRateLimited = errors.New("rate limited")
+
+// ErrNoAddress reports that a crawl could not begin because every address is
+// resting. It is a skip, not a failure: nothing was asked of the store.
+var ErrNoAddress = errors.New("no address available: every address is resting")
+
+// errNoAddressForRetry reports a page that failed and had no address to try
+// again through. It is an ordinary page failure, deliberately not ErrNoAddress.
+var errNoAddressForRetry = errors.New("no address available for another attempt")
+
+// A Lease is one address drawn for one request: a client that sends through it,
+// and a way to rest it if the request is answered with 429.
+type Lease struct {
+	Client *http.Client
+	Rest   func()
+}
+
+// Draw hands out up to n leases on distinct available addresses — fewer, or
+// none, when fewer are available.
+type Draw func(n int) []Lease
 
 // pageAttempts is how many times a single page is tried before the crawl gives
 // up on it. Each attempt draws a fresh proxy, so a retry is a different address
@@ -355,6 +426,9 @@ type Crawl struct {
 	// DeadlineReached records that the crawl stopped at its deadline rather
 	// than at the end of the catalogue, so pages past LastPage went unread.
 	DeadlineReached bool
+	// NoAddress records that the crawl stopped because no address was
+	// available for its next batch, so pages past LastPage went unread.
+	NoAddress bool
 	// LastPage is the highest-numbered page read.
 	LastPage int
 }
@@ -393,12 +467,18 @@ var beforeBatch func(start int)
 // DeadlineReached. Pages beyond that batch are not counted: on an uncapped
 // crawl there is no knowing how many there were.
 //
-// nextClient is called once per page. It must be safe to call concurrently.
+// Addresses come from draw: one per page for a batch, drawn together, and one
+// more for each retry. A batch is narrowed to the addresses available, and the
+// walk advances by the pages actually issued. With none available for a batch
+// after page one the crawl ends with what it has; with none for page one it
+// returns ErrNoAddress. A 429 rests the address that drew it. draw must be safe
+// to call concurrently.
 //
 // @spec ACQ-PAGE-001, ACQ-PAGE-002, ACQ-PAGE-003, ACQ-PAGE-004, ACQ-PAGE-007, ACQ-DEPTH-001, ACQ-DEPTH-002, ACQ-DEPTH-003, ACQ-DEPTH-004
 // @spec ACQ-FAIL-003, ACQ-FAIL-014, ACQ-FAIL-015, ACQ-FAIL-016, ACQ-FAIL-018
 // @spec ACQ-FAIL-002, ACQ-FAIL-019, ACQ-FAIL-021
-func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient func() *http.Client, concurrency, maxProducts int) (Crawl, error) {
+// @spec ACQ-REST-001, ACQ-REST-005, ACQ-REST-006, ACQ-REST-007, ACQ-REST-008, ACQ-REST-009
+func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, draw Draw, concurrency, maxProducts int) (Crawl, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -418,8 +498,9 @@ func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient fun
 		return crawl, nil
 	}
 
-	for start := 1; lastPage == 0 || start <= lastPage; start += concurrency {
-		width := concurrency
+	var width int
+	for start := 1; lastPage == 0 || start <= lastPage; start += width {
+		width = concurrency
 		if lastPage > 0 && start+width-1 > lastPage {
 			width = lastPage - start + 1
 		}
@@ -437,6 +518,17 @@ func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient fun
 			return done()
 		}
 
+		leases := draw(width)
+		if len(leases) == 0 {
+			if start == 1 {
+				return Crawl{}, ErrNoAddress
+			}
+			crawl.NoAddress = true
+			return done()
+		}
+		// Narrowed to the addresses available; the walk advances by this.
+		width = len(leases)
+
 		pages := make([][]utils.Product, width)
 		errs := make([]error, width)
 		attempts := make([]int, width)
@@ -448,13 +540,15 @@ func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient fun
 				defer wg.Done()
 				page := start + i
 
-				var err error
-				for attempts[i] = 1; attempts[i] <= pageAttempts; attempts[i]++ {
-					var products []utils.Product
-					products, err = FetchProductPage(ctx, shopifyBaseUrl, page, nextClient())
+				lease := leases[i]
+				for attempts[i] = 1; ; attempts[i]++ {
+					products, err := FetchProductPage(ctx, shopifyBaseUrl, page, lease.Client)
 					if err == nil {
 						pages[i] = products
 						return
+					}
+					if errors.Is(err, errRateLimited) {
+						lease.Rest()
 					}
 					// The pagination ceiling is an answer, not a failure; asking
 					// again through another proxy gets the same 400.
@@ -462,10 +556,18 @@ func FetchAllProducts(ctx context.Context, shopifyBaseUrl string, nextClient fun
 						errs[i] = fmt.Errorf("page %d: %w", page, err)
 						return
 					}
-				}
+					if attempts[i] == pageAttempts {
+						errs[i] = fmt.Errorf("page %d after %d attempts: %w", page, pageAttempts, err)
+						return
+					}
 
-				attempts[i] = pageAttempts
-				errs[i] = fmt.Errorf("page %d after %d attempts: %w", page, pageAttempts, err)
+					next := draw(1)
+					if len(next) == 0 {
+						errs[i] = fmt.Errorf("page %d after %d attempts: %w (last: %w)", page, attempts[i], errNoAddressForRetry, err)
+						return
+					}
+					lease = next[0]
+				}
 			}()
 		}
 		wg.Wait()
@@ -553,6 +655,9 @@ func FetchProductPage(ctx context.Context, shopifyBaseUrl string, page int, clie
 
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, fmt.Errorf("%w: %s", errRateLimited, resp.Status)
+	}
 	if resp.StatusCode == http.StatusBadRequest {
 		return nil, errPastPageLimit
 	}

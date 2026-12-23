@@ -93,8 +93,16 @@ func countRequests(pages []int, page int) int {
 	return n
 }
 
-func direct(srv *httptest.Server) func() *http.Client {
-	return func() *http.Client { return srv.Client() }
+// direct draws as many addresses as asked for, all sending straight to srv,
+// and none of which ever rests.
+func direct(srv *httptest.Server) Draw {
+	return func(n int) []Lease {
+		leases := make([]Lease, n)
+		for i := range leases {
+			leases[i] = Lease{Client: srv.Client(), Rest: func() {}}
+		}
+		return leases
+	}
 }
 
 // One failed page costs that page, not the crawl: the pages either side of it

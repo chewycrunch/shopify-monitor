@@ -102,7 +102,7 @@ func TestFetchAllProductsPaginates(t *testing.T) {
 			srv := fakeShop(t, tt.total)
 
 			crawl, err := FetchAllProducts(context.Background(), srv.URL,
-				func() *http.Client { return srv.Client() }, tt.concurrency, 0)
+				direct(srv), tt.concurrency, 0)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -133,7 +133,7 @@ func TestFetchAllProductsRequestsMaxPageSize(t *testing.T) {
 	srv := fakeShop(t, total)
 
 	crawl, err := FetchAllProducts(context.Background(), srv.URL,
-		func() *http.Client { return srv.Client() }, 3, 0)
+		direct(srv), 3, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,11 +151,11 @@ func TestFetchAllProductsRotatesPerPage(t *testing.T) {
 	var mu sync.Mutex
 	handedOut := 0
 
-	_, err := FetchAllProducts(context.Background(), srv.URL, func() *http.Client {
+	_, err := FetchAllProducts(context.Background(), srv.URL, func(n int) []Lease {
 		mu.Lock()
-		handedOut++
+		handedOut += n
 		mu.Unlock()
-		return srv.Client()
+		return direct(srv)(n)
 	}, 4, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -177,7 +177,7 @@ func TestFetchAllProductsPropagatesError(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	_, err := FetchAllProducts(context.Background(), srv.URL,
-		func() *http.Client { return srv.Client() }, 3, 0)
+		direct(srv), 3, 0)
 	if err == nil {
 		t.Fatal("expected an error when the store returns 429")
 	}
@@ -204,7 +204,7 @@ func TestFetchAllProductsHonoursMaxProducts(t *testing.T) {
 			srv := fakeShop(t, tt.total)
 
 			crawl, err := FetchAllProducts(context.Background(), srv.URL,
-				func() *http.Client { return srv.Client() }, 5, tt.maxProducts)
+				direct(srv), 5, tt.maxProducts)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -224,7 +224,7 @@ func TestFetchAllProductsDoesNotOverFetchWhenCapped(t *testing.T) {
 	srv, seen := fakeShopCounting(t, 100000)
 
 	if _, err := FetchAllProducts(context.Background(), srv.URL,
-		func() *http.Client { return srv.Client() }, 5, 200); err != nil {
+		direct(srv), 5, 200); err != nil {
 		t.Fatal(err)
 	}
 
@@ -239,7 +239,7 @@ func TestFetchAllProductsUsesOnePageSizeThroughout(t *testing.T) {
 	srv, seen := fakeShopCounting(t, pageSize*3+10)
 
 	if _, err := FetchAllProducts(context.Background(), srv.URL,
-		func() *http.Client { return srv.Client() }, 2, 0); err != nil {
+		direct(srv), 2, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -284,7 +284,7 @@ func TestFetchAllProductsStopsAtThePaginationCeiling(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	crawl, err := FetchAllProducts(context.Background(), srv.URL,
-		func() *http.Client { return srv.Client() }, 5, 0)
+		direct(srv), 5, 0)
 	if err != nil {
 		t.Fatalf("hitting the pagination ceiling should end the crawl, not fail it: %v", err)
 	}
@@ -304,7 +304,7 @@ func TestFetchAllProductsFailsOnAFirstPageRejection(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	if _, err := FetchAllProducts(context.Background(), srv.URL,
-		func() *http.Client { return srv.Client() }, 5, 0); err == nil {
+		direct(srv), 5, 0); err == nil {
 		t.Fatal("a 400 on page 1 should be an error, not an empty catalogue")
 	}
 }
@@ -341,7 +341,7 @@ func TestFetchAllProductsRetriesAFailedPage(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	crawl, err := FetchAllProducts(context.Background(), srv.URL,
-		func() *http.Client { return srv.Client() }, 1, 0)
+		direct(srv), 1, 0)
 	if err != nil {
 		t.Fatalf("a page that fails twice then succeeds should not fail the crawl: %v", err)
 	}
@@ -368,7 +368,7 @@ func TestFetchAllProductsGivesUpAfterRepeatedPageFailures(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	if _, err := FetchAllProducts(context.Background(), srv.URL,
-		func() *http.Client { return srv.Client() }, 1, 0); err == nil {
+		direct(srv), 1, 0); err == nil {
 		t.Fatal("a first page failing every attempt should fail the crawl")
 	}
 
@@ -414,7 +414,7 @@ func TestFetchAllProductsDoesNotRetryThePaginationCeiling(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	if _, err := FetchAllProducts(context.Background(), srv.URL,
-		func() *http.Client { return srv.Client() }, 1, 0); err != nil {
+		direct(srv), 1, 0); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 

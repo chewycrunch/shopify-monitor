@@ -151,8 +151,8 @@ func TestNoProxyIsNotReportedPerRequest(t *testing.T) {
 	m := recordingMonitor("http://store.test", rec)
 
 	for range 3 {
-		if c := m.nextClient(); c == nil {
-			t.Fatal("no client returned")
+		if got := m.leases(1); len(got) != 1 || got[0].Client == nil {
+			t.Fatal("no direct client drawn from an empty pool")
 		}
 	}
 
