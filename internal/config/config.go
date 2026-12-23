@@ -31,6 +31,10 @@ type Config struct {
 	// Application performance
 	PageWorkers int `conf:"default:5,help:catalog pages fetched at once; each goes through its own proxy"`
 
+	// Global rather than per store: a backstop against a crawl running for
+	// minutes, not a tuning control, so one value serves every store.
+	CrawlTimeout int `conf:"default:120000,help:longest one crawl may run in milliseconds before it ends with the pages it has read"`
+
 	// Alert delivery. Global rather than per store because one webhook is
 	// shared by every store naming it.
 	WebhookMinInterval int `conf:"default:0,help:smallest gap in milliseconds between requests to one webhook; 0 paces by the allowance the webhook itself reports"`
@@ -60,5 +64,19 @@ func Load() (Config, error) {
 		}
 		return Config{}, err
 	}
+	if err := cfg.validate(); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
+}
+
+// validate refuses settings that parse but cannot work. Kept apart from Load,
+// which reads the process's flags, so it can be exercised directly.
+//
+// @spec CFG-VALID-013
+func (c Config) validate() error {
+	if c.CrawlTimeout <= 0 {
+		return fmt.Errorf("MONITOR_CRAWL_TIMEOUT (--crawl-timeout) is %d; want a positive number of milliseconds", c.CrawlTimeout)
+	}
+	return nil
 }

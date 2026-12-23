@@ -44,6 +44,17 @@ environment rather than beside a store, because two stores sharing that resource
 could name conflicting values with no correct way to resolve them. A setting
 that governs one store belongs in the stores file beside it.
 
+A setting can also be global because one value serves every store, without any
+resource being shared. The crawl deadline, `MONITOR_CRAWL_TIMEOUT` in
+milliseconds, is one: it is a backstop against a crawl running for minutes, not
+a per-store tuning control, so it has no per-store counterpart and no `DEFAULT_`
+in its name.
+
+A global setting that cannot work is refused at startup in the same way a store
+is: a crawl timeout that is not a positive whole number of milliseconds stops
+the process, naming the setting and the value. A deadline of zero would end
+every crawl before its first page.
+
 ## The stores file
 
 TOML, one table per monitored store:

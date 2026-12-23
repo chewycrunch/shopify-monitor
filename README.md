@@ -37,6 +37,7 @@ precedence over `.env` either way.
 | `MONITOR_LOG_FORMAT`           | `--log-format`           | `text`                | `text` or `json`                                                                                                   |
 | `MONITOR_LOG_LEVEL`            | `--log-level`            | `info`                | `debug`, `info`, `warn`, or `error`                                                                                |
 | `MONITOR_PAGE_WORKERS`         | `--page-workers`         | `5`                   | Catalogue pages fetched at once, each through its own proxy                                                        |
+| `MONITOR_CRAWL_TIMEOUT`        | `--crawl-timeout`        | `120000`              | Longest one crawl may run in ms; a crawl reaching it keeps the pages already read                                  |
 | `MONITOR_WEBHOOK_MIN_INTERVAL` | `--webhook-min-interval` | `0`                   | Smallest gap in ms between requests to one webhook; `0` paces by the allowance the webhook itself reports          |
 
 Alerts are delivered asynchronously, so a store that reports hundreds of
