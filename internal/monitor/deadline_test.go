@@ -48,13 +48,14 @@ func hangingShop(t *testing.T, total int, hang func(page int) bool) (*httptest.S
 	}
 }
 
-func crawlWithDeadline(t *testing.T, srv *httptest.Server, width, maxProducts int) (Crawl, error, time.Duration) {
+// crawlWithDeadline runs one uncapped crawl two pages wide under testDeadline.
+func crawlWithDeadline(t *testing.T, srv *httptest.Server) (Crawl, time.Duration, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), testDeadline)
 	defer cancel()
 	start := time.Now()
-	crawl, err := FetchAllProducts(ctx, srv.URL, direct(srv), width, maxProducts)
-	return crawl, err, time.Since(start)
+	crawl, err := FetchAllProducts(ctx, srv.URL, direct(srv), 2, 0)
+	return crawl, time.Since(start), err
 }
 
 // The deadline cancels what is in flight and asks for nothing more.
@@ -63,7 +64,10 @@ func crawlWithDeadline(t *testing.T, srv *httptest.Server, width, maxProducts in
 func TestCrawlDeadlineCancelsRequestsInFlight(t *testing.T) {
 	srv, seen, cutOff := hangingShop(t, pageSize*20, func(page int) bool { return page >= 3 })
 
-	_, _, elapsed := crawlWithDeadline(t, srv, 2, 0)
+	_, elapsed, err := crawlWithDeadline(t, srv)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	if elapsed > time.Second {
 		t.Errorf("crawl took %v against a %v deadline", elapsed, testDeadline)
@@ -96,7 +100,7 @@ func TestCrawlDeadlineKeepsPagesAlreadyRead(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srv, _, _ := hangingShop(t, pageSize*20, tt.hang)
 
-			crawl, err, _ := crawlWithDeadline(t, srv, 2, 0)
+			crawl, _, err := crawlWithDeadline(t, srv)
 			if err != nil {
 				t.Fatalf("a crawl reaching its deadline after page one should complete, not fail: %v", err)
 			}
@@ -123,7 +127,7 @@ func TestCrawlDeadlineKeepsPagesAlreadyRead(t *testing.T) {
 func TestCrawlDeadlineInTheFinalBatch(t *testing.T) {
 	srv, _, _ := hangingShop(t, pageSize*3+10, func(p int) bool { return p == 3 })
 
-	crawl, err, _ := crawlWithDeadline(t, srv, 2, 0)
+	crawl, _, err := crawlWithDeadline(t, srv)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -142,7 +146,7 @@ func TestCrawlDeadlineInTheFinalBatch(t *testing.T) {
 func TestCrawlDeadlineBeforeTheFirstPageFails(t *testing.T) {
 	srv, _, _ := hangingShop(t, pageSize*5, func(p int) bool { return p == 1 })
 
-	if _, err, _ := crawlWithDeadline(t, srv, 2, 0); err == nil {
+	if _, _, err := crawlWithDeadline(t, srv); err == nil {
 		t.Fatal("a crawl that never read its first page should fail")
 	}
 }
@@ -155,7 +159,7 @@ func TestCrawlDeadlineBetweenBatches(t *testing.T) {
 	srv, seen, _ := hangingShop(t, pageSize*20, func(int) bool { return false })
 	pauseBeforeBatch(t, 3, 2*testDeadline)
 
-	crawl, err, _ := crawlWithDeadline(t, srv, 2, 0)
+	crawl, _, err := crawlWithDeadline(t, srv)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -301,9 +305,9 @@ func TestDeadlineEndedCrawlEndsAFailureRun(t *testing.T) {
 	for _, r := range rec.records(t) {
 		switch r["msg"] {
 		case "fetch failed, retrying next cycle":
-			got = append(got, "failed:"+strconv.Itoa(int(r["consecutive_failures"].(float64))))
+			got = append(got, "failed:"+strconv.Itoa(intField(t, r, "consecutive_failures")))
 		case "fetch recovered":
-			got = append(got, "recovered:"+strconv.Itoa(int(r["after_failures"].(float64))))
+			got = append(got, "recovered:"+strconv.Itoa(intField(t, r, "after_failures")))
 		}
 	}
 	if want := []string{"failed:1", "recovered:1"}; !slices.Equal(got, want) {

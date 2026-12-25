@@ -72,7 +72,9 @@ func writeCataloguePage(t *testing.T, w http.ResponseWriter, page, total int) {
 	w.Header().Set("Content-Type", "application/json")
 	// The only way this fails is a client that hung up, which the poll-loop
 	// tests do on purpose when they stop watching mid-request.
-	_ = json.NewEncoder(w).Encode(map[string]any{"products": products})
+	if err := json.NewEncoder(w).Encode(map[string]any{"products": products}); err != nil {
+		return
+	}
 }
 
 func missedPages(c Crawl) []int {
@@ -401,6 +403,16 @@ func (l *logRecorder) records(t *testing.T) []map[string]any {
 	return out
 }
 
+// intField reads a numeric field from a decoded JSON log record.
+func intField(t *testing.T, r map[string]any, key string) int {
+	t.Helper()
+	v, ok := r[key].(float64)
+	if !ok {
+		t.Fatalf("log record %v: field %q is %T, want a number", r["msg"], key, r[key])
+	}
+	return int(v)
+}
+
 func withMessage(records []map[string]any, msg string) []map[string]any {
 	var out []map[string]any
 	for _, r := range records {
@@ -434,8 +446,7 @@ func watchUntil(t *testing.T, m *Monitor, done func() bool) {
 	for !done() {
 		if time.Now().After(deadline) {
 			cancel()
-			<-result
-			t.Fatal("timed out waiting for the watch loop")
+			t.Fatalf("timed out waiting for the watch loop (it ended with %v)", <-result)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -500,7 +511,10 @@ func TestWatchCrawlReportsMissedPagesOncePerCrawl(t *testing.T) {
 		if r["missed"] != float64(1) {
 			t.Errorf("report says %v pages missed, want 1", r["missed"])
 		}
-		got, _ := r["pages"].([]any)
+		got, ok := r["pages"].([]any)
+		if !ok {
+			t.Errorf("report's pages field is %T, want a list", r["pages"])
+		}
 		if len(got) != 1 || got[0] != float64(2) {
 			t.Errorf("report names pages %v, want [2]", r["pages"])
 		}
@@ -542,9 +556,9 @@ func TestPartialWatchCrawlEndsAFailureRun(t *testing.T) {
 	for _, r := range rec.records(t) {
 		switch r["msg"] {
 		case "fetch failed, retrying next cycle":
-			got = append(got, "failed:"+strconv.Itoa(int(r["consecutive_failures"].(float64))))
+			got = append(got, "failed:"+strconv.Itoa(intField(t, r, "consecutive_failures")))
 		case "fetch recovered":
-			got = append(got, "recovered:"+strconv.Itoa(int(r["after_failures"].(float64))))
+			got = append(got, "recovered:"+strconv.Itoa(intField(t, r, "after_failures")))
 		case "crawl missed pages":
 			got = append(got, "missed")
 		}
