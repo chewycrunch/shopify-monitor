@@ -232,8 +232,9 @@ func TestRateLimitRestsAnUnusableEntryThatWentDirect(t *testing.T) {
 	m := recordingMonitor(srv.URL, &logRecorder{})
 	m.proxyBroker = pool
 
-	_, _ = m.crawl(context.Background())
-
+	if _, err := m.crawl(context.Background()); err == nil {
+		t.Fatal("a crawl whose only page was refused with 429 should fail")
+	}
 	if pool.Available() != 0 {
 		t.Error("the entry that drew the 429 is still available")
 	}
@@ -275,9 +276,9 @@ func TestSkippedAndStoppedCrawlsInThePollLoop(t *testing.T) {
 	for _, r := range rec.records(t) {
 		switch r["msg"] {
 		case "fetch failed, retrying next cycle":
-			got = append(got, "failed:"+strconv.Itoa(int(r["consecutive_failures"].(float64))))
+			got = append(got, "failed:"+strconv.Itoa(intField(t, r, "consecutive_failures")))
 		case "fetch recovered":
-			got = append(got, "recovered:"+strconv.Itoa(int(r["after_failures"].(float64))))
+			got = append(got, "recovered:"+strconv.Itoa(intField(t, r, "after_failures")))
 		case "crawl skipped, no address available":
 			if r["level"] != "DEBUG" {
 				t.Errorf("skipped crawl logged at %v, want DEBUG", r["level"])
@@ -350,7 +351,11 @@ func TestMonitorDrawsFromThePool(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	m := NewMonitor(srv.URL, nil, proxy.NewProxyManager(0), 1, 0, time.Minute)
-	_, _ = m.crawl(context.Background()) // rests the local address
+	// The first crawl's page one is refused with 429, which fails the crawl and
+	// rests the local address.
+	if _, err := m.crawl(context.Background()); err == nil || errors.Is(err, ErrNoAddress) {
+		t.Fatalf("first crawl returned %v, want the 429 failure", err)
+	}
 	_, err := m.crawl(context.Background())
 
 	if !errors.Is(err, ErrNoAddress) {

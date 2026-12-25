@@ -1,0 +1,46 @@
+name: ci
+
+# Checks a change before it reaches main, and main itself after.
+#
+# Everything runs through the Taskfile so this, the pre-commit hook and a local
+# `task check` mean the same thing, with one pinned golangci-lint version.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# A newer push to the same branch makes the running check obsolete.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The version the image is built with (see the Dockerfile), not go.mod's
+      # minimum: tests should run on the toolchain that ships.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+
+      - uses: go-task/setup-task@v1
+
+      - name: Install golangci-lint
+        run: task tools
+
+      # Formatting with import grouping, go.mod drift, and lint — the hook's
+      # three checks.
+      - name: Check
+        run: task check
+
+      # -race needs cgo, which the hosted runner has and a Windows dev machine
+      # often does not; this is where the race detector actually runs.
+      - name: Test
+        run: task test
